@@ -52,10 +52,11 @@ struct PermName { unsigned id; std::wstring name, desc; };
 struct PermVal { uint64 schid, dbid; int type; uint64 owner; unsigned id; int value, neg, skip; };
 struct Group { bool channel; uint64 id; std::wstring name; };
 struct Val { bool has = false, hasGrant = false; int value = 0, neg = 0, skip = 0, grant = 0; };
-struct Row { std::wstring key, text, value, skip, neg, grant; unsigned perm = 0; int depth = 0; bool node = false, bold = false; };
+struct Row { std::wstring key, disp, text, value, skip, neg, grant; unsigned perm = 0; int depth = 0; bool node = false, bold = false; };
 typedef std::map<std::pair<std::wstring, unsigned>, Val> Perms;  // (yetki adı, id) -> değer, ada göre sıralı
 
-enum { WM_TARGET = WM_APP + 1, WM_NAME, WM_GROUP, WM_VAL, WM_DONE, WM_STATUS };
+enum { WM_TARGET = WM_APP + 1, WM_NAME, WM_GROUP, WM_VAL, WM_DONE, WM_STATUS, WM_OVER };
+enum { T_FILL = 1, T_ANIM = 2, T_SCROLL = 7777 };
 enum { ID_FILTER = 100, ID_LIST, ID_VALUE, ID_GRANT, ID_SKIP, ID_APPLY, ID_DEL, ID_RELOAD, ID_EXPORT, ID_MODE, ID_CLOSE };
 
 // Yalnızca pencere thread'i kullanır
@@ -64,6 +65,10 @@ static std::map<unsigned, PermName> g_names;
 static std::map<uint64, std::wstring> g_sg, g_cg;
 static std::map<std::tuple<int, uint64, unsigned>, Val> g_vals;  // (tür, sahip, yetki)
 static std::vector<Row> g_rows;
+static decltype(g_vals) g_new;  // yeni veri hazır olana kadar eskisi ekranda kalır
+static int g_animAt = 0, g_hidden = 0, g_left = 0, g_hot = -1, g_scroll = 0;
+static bool g_closing = false, g_restoring = false;
+static std::wstring g_closeKey;
 static std::set<std::wstring> g_open = { L"sg", L"cl", L"ch" };
 static HWND hTitle, hFL, hFilter, hList, hValue, hGrant, hSkip, hL1, hL2, hApply, hDel, hStatus, hReload, hExport, hMode, hClose;
 static HBRUSH g_bg, g_field;
@@ -177,9 +182,20 @@ static void section(const std::wstring& k, const wchar_t* label, int type, std::
     if (type == 0 && addNode(L"sg:all", L"All", 1, true, true)) addPerms(allGroups(), 2);
 }
 
+static int shown() { return (int)g_rows.size() - g_hidden; }
+static int vis(int i) { return i < g_animAt ? i : i + g_hidden; }  // ekrandaki satır -> g_rows
+static void setCount() {
+    ListView_SetItemCountEx(hList, shown(), LVSICF_NOSCROLL | LVSICF_NOINVALIDATEALL);
+    InvalidateRect(hList, nullptr, FALSE);
+}
+
 static void fill() {
-    int top = ListView_GetTopIndex(hList);
-    int page = ListView_GetCountPerPage(hList);
+    int sel = ListView_GetNextItem(hList, -1, LVNI_SELECTED);
+    std::wstring selKey;
+    unsigned selId = 0;
+    if (sel >= 0 && vis(sel) < (int)g_rows.size()) { selKey = g_rows[vis(sel)].key; selId = g_rows[vis(sel)].perm; }
+    KillTimer(GetParent(hList), T_ANIM);
+    g_hidden = 0; g_closing = false;
     g_rows.clear();
     section(L"sg", L"Server Groups", 0, &g_sg, L"");
     section(L"cl", L"Client", 1, nullptr, g_target.nick);
@@ -193,29 +209,56 @@ static void fill() {
         for (auto& n : g_names) if (!(n.first & 0x8000)) p[key(n.first)] = Val();
         addPerms(p, 1);
     }
-    SendMessageW(hList, WM_SETREDRAW, FALSE, 0);
-    ListView_DeleteAllItems(hList);
-    for (int i = 0; i < (int)g_rows.size(); i++) {
-        Row& r = g_rows[i];
-        std::wstring first = std::wstring(r.depth * 5, L' ') + r.text;
-        LVITEMW item = {};
-        item.mask = LVIF_TEXT;
-        item.iItem = i;
-        item.pszText = (LPWSTR)first.c_str();
-        ListView_InsertItem(hList, &item);
-        ListView_SetItemText(hList, i, 1, (LPWSTR)r.value.c_str());
-        ListView_SetItemText(hList, i, 2, (LPWSTR)r.skip.c_str());
-        ListView_SetItemText(hList, i, 3, (LPWSTR)r.neg.c_str());
-        ListView_SetItemText(hList, i, 4, (LPWSTR)r.grant.c_str());
+    std::wstring parent;
+    for (auto& r : g_rows) {
+        if (r.node) parent = r.key; else r.key = parent;
+        r.disp = std::wstring(r.depth * 5, L' ') + r.text;
     }
-    int last = (int)g_rows.size() - 1;
-    if (top > 0) ListView_EnsureVisible(hList, top + page - 1 < last ? top + page - 1 : last, FALSE);
-    SendMessageW(hList, WM_SETREDRAW, TRUE, 0);
-    InvalidateRect(hList, nullptr, TRUE);
+    g_restoring = true;
+    ListView_SetItemState(hList, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+    setCount();
+    for (int i = 0; selId && i < (int)g_rows.size(); i++)
+        if (g_rows[i].perm == selId && g_rows[i].key == selKey) {
+            ListView_SetItemState(hList, i, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+            break;
+        }
+    g_restoring = false;
+}
+
+// Açılma/kapanma animasyonu
+static void toggle(HWND w, int i) {
+    if (g_closing) return;
+    if (g_hidden) fill();
+    if (i < 0 || i >= (int)g_rows.size() || !g_rows[i].node || !text(hFilter).empty()) return;
+    std::wstring k = g_rows[i].key;
+    int depth = g_rows[i].depth;
+    bool open = g_open.count(k) != 0;
+    if (!open) { g_open.insert(k); fill(); }
+    int n = 0;
+    while (i + 1 + n < (int)g_rows.size() && g_rows[i + 1 + n].depth > depth) n++;
+    if (!n) { if (open) { g_open.erase(k); fill(); } return; }
+    g_closing = open;
+    g_closeKey = k;
+    g_left = n;
+    g_animAt = i + 1;
+    g_hidden = open ? 0 : n;
+    setCount();
+    SetTimer(w, T_ANIM, 15, nullptr);
+}
+
+static void animate(HWND w) {
+    int step = g_left / 4 + 1;
+    if (step > g_left) step = g_left;
+    g_left -= step;
+    g_hidden += g_closing ? step : -step;
+    setCount();
+    if (g_left) return;
+    KillTimer(w, T_ANIM);
+    if (g_closing) { g_open.erase(g_closeKey); fill(); }
 }
 
 static void reload() {
-    g_vals.clear();
+    g_new.clear();
     SetWindowTextW(hTitle, (g_target.nick + L" in channel \"" + g_target.chName + L"\"").c_str());
     status(L"");
     fill();
@@ -228,7 +271,7 @@ static void reload() {
 
 static unsigned selectedPerm() {
     int i = ListView_GetNextItem(hList, -1, LVNI_SELECTED);
-    return i >= 0 && i < (int)g_rows.size() ? g_rows[i].perm : 0;
+    return i >= 0 && i < shown() ? g_rows[vis(i)].perm : 0;
 }
 
 static bool number(HWND h, int& out) {
@@ -281,7 +324,38 @@ static void exportText(HWND w) {
     fclose(f);
 }
 
+static void hover(HWND h, int i) {
+    if (i == g_hot) return;
+    int old = g_hot;
+    g_hot = i;
+    if (old >= 0) ListView_RedrawItems(h, old, old);
+    if (i >= 0) ListView_RedrawItems(h, i, i);
+}
+
 static LRESULT CALLBACK listProc(HWND h, UINT m, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    if (m == WM_MOUSEMOVE) {
+        LVHITTESTINFO ht = {};
+        ht.pt.x = (short)LOWORD(lp); ht.pt.y = (short)HIWORD(lp);
+        hover(h, ListView_HitTest(h, &ht));
+        TRACKMOUSEEVENT t = { sizeof(t), TME_LEAVE, h, 0 };
+        TrackMouseEvent(&t);
+    }
+    if (m == WM_MOUSELEAVE) hover(h, -1);
+    if (m == WM_MOUSEWHEEL) {  // yumuşak kaydırma
+        g_scroll -= GET_WHEEL_DELTA_WPARAM(wp) / 20;
+        SetTimer(h, T_SCROLL, 15, nullptr);
+        return 0;
+    }
+    if (m == WM_TIMER && wp == T_SCROLL) {
+        int step = g_scroll / 4;
+        if (!step && g_scroll) step = g_scroll > 0 ? 1 : -1;
+        RECT rc = {};
+        if (step && ListView_GetItemRect(h, ListView_GetTopIndex(h), &rc, LVIR_BOUNDS))
+            ListView_Scroll(h, 0, step * (rc.bottom - rc.top));
+        g_scroll -= step;
+        if (!g_scroll) KillTimer(h, T_SCROLL);
+        return 0;
+    }
     if (m == WM_NOTIFY && ((NMHDR*)lp)->code == NM_CUSTOMDRAW) {
         NMCUSTOMDRAW* cd = (NMCUSTOMDRAW*)lp;
         if (cd->dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
@@ -312,7 +386,7 @@ static void create(HWND w) {
     hTitle = make(w, L"STATIC", L"", SS_CENTER | SS_NOPREFIX, 0);
     hFL = make(w, L"STATIC", L"Filter:", 0, 0);
     hFilter = make(w, L"EDIT", L"", edit, ID_FILTER);
-    hList = make(w, WC_LISTVIEWW, L"", LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_TABSTOP, ID_LIST);
+    hList = make(w, WC_LISTVIEWW, L"", LVS_REPORT | LVS_OWNERDATA | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_TABSTOP, ID_LIST);
     ListView_SetExtendedListViewStyle(hList, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
     ListView_SetBkColor(hList, BG);
     ListView_SetTextBkColor(hList, BG);
@@ -371,6 +445,7 @@ static LRESULT CALLBACK wndProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     case WM_TARGET: {
         Target* t = (Target*)lp;
         if (t->schid != g_target.schid) { g_names.clear(); g_sg.clear(); g_cg.clear(); }
+        g_vals.clear();
         g_target = *t; delete t;
         reload();
         return 0;
@@ -390,14 +465,23 @@ static LRESULT CALLBACK wndProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     case WM_VAL: {
         PermVal* p = (PermVal*)lp;
         if (p->schid == g_target.schid && p->dbid == g_target.dbid) {
-            Val& v = g_vals[std::make_tuple(p->type, p->owner, p->id & 0x7FFF)];
+            Val& v = g_new[std::make_tuple(p->type, p->owner, p->id & 0x7FFF)];
             if (p->id & 0x8000) { v.hasGrant = true; v.grant = p->value; }
             else { v.has = true; v.value = p->value; v.neg = p->neg; v.skip = p->skip; }
         }
         delete p;
         return 0;
     }
-    case WM_DONE: fill(); return 0;
+    case WM_DONE: SetTimer(w, T_FILL, 40, nullptr); return 0;
+    case WM_OVER:
+        g_vals.swap(g_new);
+        g_new.clear();
+        SetTimer(w, T_FILL, 40, nullptr);
+        return 0;
+    case WM_TIMER:
+        if (wp == T_FILL) { KillTimer(w, T_FILL); fill(); }
+        else if (wp == T_ANIM) animate(w);
+        return 0;
     case WM_STATUS: {
         std::wstring* s = (std::wstring*)lp;
         if (s->empty()) reload(); else status(s->c_str());
@@ -406,7 +490,7 @@ static LRESULT CALLBACK wndProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     }
     case WM_COMMAND:
         switch (LOWORD(wp)) {
-        case ID_FILTER: if (HIWORD(wp) == EN_CHANGE) fill(); break;
+        case ID_FILTER: if (HIWORD(wp) == EN_CHANGE) SetTimer(w, T_FILL, 120, nullptr); break;
         case ID_MODE: if (HIWORD(wp) == CBN_SELCHANGE) fill(); break;
         case ID_APPLY: change(false); break;
         case ID_DEL:
@@ -420,26 +504,32 @@ static LRESULT CALLBACK wndProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     case WM_NOTIFY: {
         NMHDR* n = (NMHDR*)lp;
         if (n->idFrom != ID_LIST) break;
+        if (n->code == LVN_GETDISPINFOW) {
+            LVITEMW& it = ((NMLVDISPINFOW*)lp)->item;
+            if ((it.mask & LVIF_TEXT) && it.iItem >= 0 && it.iItem < shown()) {
+                Row& row = g_rows[vis(it.iItem)];
+                const std::wstring* c[] = { &row.disp, &row.value, &row.skip, &row.neg, &row.grant };
+                it.pszText = (LPWSTR)c[it.iSubItem]->c_str();
+            }
+            return 0;
+        }
         if (n->code == NM_CUSTOMDRAW) {
             NMLVCUSTOMDRAW* cd = (NMLVCUSTOMDRAW*)lp;
             if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
             if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
                 size_t i = cd->nmcd.dwItemSpec;
-                SelectObject(cd->nmcd.hdc, i < g_rows.size() && g_rows[i].bold ? g_bold : g_font);
+                SelectObject(cd->nmcd.hdc, (int)i < shown() && g_rows[vis((int)i)].bold ? g_bold : g_font);
+                cd->clrTextBk = (int)i == g_hot ? RGB(48, 48, 48) : BG;
                 return CDRF_NEWFONT;
             }
             return CDRF_DODEFAULT;
         }
         if (n->code == NM_CLICK) {
             int i = ((NMITEMACTIVATE*)lp)->iItem;
-            if (i >= 0 && i < (int)g_rows.size() && g_rows[i].node) {
-                std::wstring k = g_rows[i].key;
-                if (!g_open.erase(k)) g_open.insert(k);
-                fill();
-            }
+            if (i >= 0 && i < shown()) toggle(w, vis(i));
         } else if (n->code == LVN_ITEMCHANGED && (((NMLISTVIEW*)lp)->uNewState & LVIS_SELECTED)) {
             unsigned id = selectedPerm();
-            if (!id) return 0;
+            if (!id || g_restoring) return 0;
             Val v;
             auto it = g_vals.find(std::make_tuple(1, g_target.dbid, id));
             if (it != g_vals.end()) v = it->second;
@@ -487,7 +577,7 @@ static DWORD WINAPI uiThread(LPVOID param) {
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
     wc.lpszClassName = L"TS3ClientPermsDark";
     RegisterClassW(&wc);
-    HWND w = CreateWindowExW(0, wc.lpszClassName, L"Permissions Overview", WS_OVERLAPPEDWINDOW,
+    HWND w = CreateWindowExW(0, wc.lpszClassName, L"Permissions Overview", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         CW_USEDEFAULT, CW_USEDEFAULT, 660, 560, nullptr, nullptr, g_inst, nullptr);
     g_names.clear(); g_sg.clear(); g_cg.clear();
     g_target = Target();
@@ -582,7 +672,7 @@ EXPORT void ts3plugin_onPermissionOverviewEvent(uint64 schid, uint64 dbid, uint6
     if (g_wnd) post(WM_VAL, new PermVal{ schid, dbid, type, type == 3 ? id2 : id1, id, value, neg, skip });
 }
 EXPORT void ts3plugin_onPermissionOverviewFinishedEvent(uint64) {
-    if (g_wnd) PostMessageW(g_wnd, WM_DONE, 0, 0);
+    if (g_wnd) PostMessageW(g_wnd, WM_OVER, 0, 0);
 }
 
 static int result(const char* msg, unsigned error, const char* rc) {
