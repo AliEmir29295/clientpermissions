@@ -434,7 +434,7 @@ EXPORT void ts3plugin_onPermissionOverviewFinishedEvent(uint64) {
 static int result(const char* msg, unsigned error, const char* rc) {
     if (!g_wnd || !rc || !*rc) return 0;
     if (strcmp(rc, g_rcList) == 0) {  // liste isteği: sadece hatayı göster
-        if (error != ERROR_ok && error != ERROR_database_empty_result)
+        if (error != ERROR_ok && error != 0x0501 /* database empty result */)
             post(WM_STATUS, new std::wstring(L"Hata: " + widen(msg)));
         return 1;
     }
