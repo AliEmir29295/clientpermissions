@@ -142,15 +142,14 @@ public:
     }
 
     void perms(QTreeWidgetItem* parent, const Perms& p) {
-        QMap<QString, unsigned> sorted;
-        for (unsigned id : p.keys())
-            if (label(id).contains(filter->text(), Qt::CaseInsensitive)) sorted.insertMulti(label(id), id);
-        for (auto it = sorted.begin(); it != sorted.end(); ++it) {
-            Val x = p.value(it.value());
+        for (auto it = p.begin(); it != p.end(); ++it) {  // QMap: yetki numarası sırası
+            QString name = label(it.key());
+            if (!name.contains(filter->text(), Qt::CaseInsensitive)) continue;
+            Val x = it.value();
             auto* i = new QTreeWidgetItem(parent);
-            i->setText(0, it.key());
-            i->setToolTip(0, names.value(it.value()).second);
-            i->setData(0, Qt::UserRole + 1, it.value());
+            i->setText(0, name);
+            i->setToolTip(0, names.value(it.key()).second);
+            i->setData(0, Qt::UserRole + 1, it.key());
             if (x.has) {
                 i->setText(1, QString::number(x.value));
                 i->setText(2, x.skip ? "✔" : "");
