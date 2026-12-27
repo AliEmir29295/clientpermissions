@@ -37,14 +37,15 @@
 static TS3Functions ts3;
 static char* g_pluginID = nullptr;
 static HINSTANCE g_inst;
+static char g_rcList[128] = {};
 static char g_rc[128] = {};  // son ekle/sil isteğinin return code'u
 static HWND volatile g_wnd = nullptr;
 static HANDLE g_thread = nullptr;
 
-struct Target { uint64 schid, dbid; std::wstring nick; };
+struct Target { uint64 schid, dbid; std::wstring nick; uint64 channel = 0; };
 struct PermName { unsigned id; std::wstring name; };
-struct PermVal { uint64 schid, dbid; unsigned id; int value, skip; };
-struct Value { bool has = false, hasGrant = false; int value = 0, skip = 0, grant = 0; };
+struct PermVal { uint64 schid, dbid; unsigned id; int value, skip, type; };
+struct Value { bool has = false, hasGrant = false; int value = 0, skip = 0, grant = 0; std::wstring other; };
 
 enum { WM_TARGET = WM_APP + 1, WM_NAME, WM_NAMES_DONE, WM_VAL, WM_VALS_DONE, WM_STATUS };
 enum { ID_SEARCH = 100, ID_ONLY, ID_LIST, ID_VALUE, ID_GRANT, ID_SKIP, ID_APPLY, ID_DEL, ID_REFRESH };
@@ -100,6 +101,7 @@ static void fill() {
             ListView_SetItemText(hList, row, 1, (LPWSTR)a.c_str());
             ListView_SetItemText(hList, row, 2, (LPWSTR)b.c_str());
             ListView_SetItemText(hList, row, 3, (LPWSTR)c.c_str());
+            ListView_SetItemText(hList, row, 4, (LPWSTR)v.other.c_str());
         }
         row++;
     }
@@ -114,7 +116,8 @@ static void refresh(HWND w) {
     status(g_names.empty() ? L"Yükleniyor..." : L"");
     fill();
     if (g_names.empty()) ts3.requestPermissionList(g_target.schid, nullptr);
-    ts3.requestClientPermList(g_target.schid, g_target.dbid, nullptr);
+    ts3.createReturnCode(g_pluginID, g_rcList, sizeof(g_rcList));
+    ts3.requestPermissionOverview(g_target.schid, g_target.dbid, g_target.channel, g_rcList);
 }
 
 static unsigned selectedPerm() {
@@ -141,7 +144,7 @@ static void change(bool remove) {
     int vals[2], skips[2], n = 0;
     if (remove) {
         auto it = g_values.find(id);
-        if (it == g_values.end()) return;
+        if (it == g_values.end() || (!it->second.has && !it->second.hasGrant)) { status(L"Bu yetki gruptan/kanaldan geliyor, client yetkisi yok."); return; }
         if (it->second.has) ids[n++] = id;
         if (it->second.hasGrant) ids[n++] = id | 0x8000;
     } else {
@@ -200,12 +203,12 @@ static void create(HWND w) {
     ListView_SetTextColor(hList, TXT);
     SetWindowTheme(hList, L"DarkMode_Explorer", nullptr);
     SetWindowSubclass(hList, listProc, 1, 0);
-    const wchar_t* cols[] = { L"Permission", L"Value", L"Skip", L"Grant" };
-    for (int i = 0; i < 4; i++) {
+    const wchar_t* cols[] = { L"Permission", L"Value", L"Skip", L"Grant", L"Grup / Kanal" };
+    for (int i = 0; i < 5; i++) {
         LVCOLUMNW c = {};
         c.mask = LVCF_TEXT | LVCF_WIDTH;
         c.pszText = (LPWSTR)cols[i];
-        c.cx = i ? 80 : 460;
+        c.cx = i == 0 ? 340 : i == 4 ? 260 : 60;
         ListView_InsertColumn(hList, i, &c);
     }
     hL1 = make(w, L"STATIC", L"Value", 0, 0);
@@ -258,8 +261,16 @@ static LRESULT CALLBACK wndProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         PermVal* p = (PermVal*)lp;
         if (p->schid == g_target.schid && p->dbid == g_target.dbid) {
             Value& v = g_values[p->id & 0x7FFF];
-            if (p->id & 0x8000) { v.hasGrant = true; v.grant = p->value; }
-            else { v.has = true; v.value = p->value; v.skip = p->skip; }
+            bool grant = (p->id & 0x8000) != 0;
+            if (p->type == 1) {  // 1 = client yetkisi (düzenlenebilen)
+                if (grant) { v.hasGrant = true; v.grant = p->value; }
+                else { v.has = true; v.value = p->value; v.skip = p->skip; }
+            } else if (!grant) {
+                const wchar_t* src = p->type == 0 ? L"Server grubu" : p->type == 2 ? L"Kanal"
+                    : p->type == 3 ? L"Kanal grubu" : L"Kanal client";
+                std::wstring part = std::wstring(src) + L": " + std::to_wstring(p->value);
+                if (v.other.find(part) == std::wstring::npos) v.other += (v.other.empty() ? L"" : L", ") + part;
+            }
         }
         delete p;
         return 0;
@@ -267,7 +278,7 @@ static LRESULT CALLBACK wndProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     case WM_NAMES_DONE: case WM_VALS_DONE: {
         fill();
         wchar_t b[96];
-        swprintf(b, 96, L"%zu yetki, %zu tanesi bu client'ta tanımlı", g_names.size(), g_values.size());
+        swprintf(b, 96, L"%zu yetki, %zu tanesi bu kullanıcı için tanımlı", g_names.size(), g_values.size());
         status(b);
         return 0;
     }
@@ -339,7 +350,7 @@ static DWORD WINAPI uiThread(LPVOID param) {
     wc.lpszClassName = L"TS3ClientPermsDark";
     RegisterClassW(&wc);
     HWND w = CreateWindowExW(0, wc.lpszClassName, L"Client Permissions", WS_OVERLAPPEDWINDOW,
-        CW_USEDEFAULT, CW_USEDEFAULT, 780, 620, nullptr, nullptr, g_inst, nullptr);
+        CW_USEDEFAULT, CW_USEDEFAULT, 940, 620, nullptr, nullptr, g_inst, nullptr);
     BOOL dark = TRUE;
     DwmSetWindowAttribute(w, 20, &dark, sizeof(dark));
     g_names.clear();
@@ -400,6 +411,7 @@ EXPORT void ts3plugin_onMenuItemEvent(uint64 schid, enum PluginMenuType type, in
         t->nick = widen(nick);
         ts3.freeMemory(nick);
     }
+    ts3.getChannelOfClient(schid, client, &t->channel);
     if (g_wnd) { post(WM_TARGET, t); SetForegroundWindow(g_wnd); return; }
     if (g_thread) { WaitForSingleObject(g_thread, 1000); CloseHandle(g_thread); }
     g_thread = CreateThread(nullptr, 0, uiThread, t, 0, nullptr);
@@ -411,15 +423,22 @@ EXPORT void ts3plugin_onPermissionListEvent(uint64, unsigned int id, const char*
 EXPORT void ts3plugin_onPermissionListFinishedEvent(uint64) {
     if (g_wnd) PostMessageW(g_wnd, WM_NAMES_DONE, 0, 0);
 }
-EXPORT void ts3plugin_onClientPermListEvent(uint64 schid, uint64 dbid, unsigned int id, int value, int, int skip) {
-    if (g_wnd) post(WM_VAL, new PermVal{ schid, dbid, id, value, skip });
+EXPORT void ts3plugin_onPermissionOverviewEvent(uint64 schid, uint64 dbid, uint64, int type, uint64, uint64,
+        unsigned int id, int value, int, int skip) {
+    if (g_wnd) post(WM_VAL, new PermVal{ schid, dbid, id, value, skip, type });
 }
-EXPORT void ts3plugin_onClientPermListFinishedEvent(uint64, uint64) {
+EXPORT void ts3plugin_onPermissionOverviewFinishedEvent(uint64) {
     if (g_wnd) PostMessageW(g_wnd, WM_VALS_DONE, 0, 0);
 }
 
 static int result(const char* msg, unsigned error, const char* rc) {
-    if (!g_wnd || !rc || !*rc || strcmp(rc, g_rc) != 0) return 0;
+    if (!g_wnd || !rc || !*rc) return 0;
+    if (strcmp(rc, g_rcList) == 0) {  // liste isteği: sadece hatayı göster
+        if (error != ERROR_ok && error != ERROR_database_empty_result)
+            post(WM_STATUS, new std::wstring(L"Hata: " + widen(msg)));
+        return 1;
+    }
+    if (strcmp(rc, g_rc) != 0) return 0;
     // boş metin = başarılı, listeyi yenile
     post(WM_STATUS, new std::wstring(error == ERROR_ok ? L"" : L"Hata: " + widen(msg)));
     return 1;
