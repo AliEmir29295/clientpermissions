@@ -7,8 +7,8 @@ on:
   workflow_dispatch:
 
 env:
-  # Client API 24 (TS3 3.5.x, Qt 5.12)
-  QT_VERSION: '5.12.12'
+  # Client API 26 (TS3 3.6.x, Qt 5.15)
+  QT_VERSION: '5.15.2'
 
 jobs:
   dll:
@@ -18,10 +18,10 @@ jobs:
       matrix:
         include:
           - arch: x64
-            qt_arch: win64_msvc2017_64
+            qt_arch: win64_msvc2019_64
             out: clientpermissions_win64.dll
           - arch: x86
-            qt_arch: win32_msvc2017
+            qt_arch: win32_msvc2019
             out: clientpermissions_win32.dll
     steps:
       - uses: actions/checkout@v4
