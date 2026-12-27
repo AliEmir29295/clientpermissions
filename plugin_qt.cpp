@@ -272,7 +272,7 @@ static QPointer<Window> win;
 // ---- TS3 plugin arayüzü ----
 EXPORT const char* ts3plugin_name() { return "Client Perms Dark"; }
 EXPORT const char* ts3plugin_version() { return "2.0"; }
-EXPORT int ts3plugin_apiVersion() { return 24; }
+EXPORT int ts3plugin_apiVersion() { return 26; }
 EXPORT const char* ts3plugin_author() { return "you"; }
 EXPORT const char* ts3plugin_description() { return "Permissions Overview (düzenlenebilir)"; }
 EXPORT void ts3plugin_setFunctionPointers(const struct TS3Functions funcs) { ts3 = funcs; }
