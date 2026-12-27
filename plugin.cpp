@@ -1,7 +1,13 @@
 // TS3 "Client Permissions" eklentisi (dark tema) -> clientperms_win64.dll
+#ifndef UNICODE
 #define UNICODE
+#endif
+#ifndef _UNICODE
 #define _UNICODE
+#endif
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
 #include <commctrl.h>
 #include <uxtheme.h>
@@ -16,6 +22,7 @@
 
 #include "teamspeak/public_definitions.h"
 #include "teamspeak/public_errors.h"
+#include "teamspeak/public_rare_definitions.h"
 #include "plugin_definitions.h"
 #include "ts3_functions.h"
 
