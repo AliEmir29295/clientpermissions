@@ -131,7 +131,63 @@ public:
         return c && isIcon(c->data(0, Qt::UserRole + 1).toUInt());
     }
 
+    bool picking = false;
+    QSet<QWidget*> before;  // icon penceresinden önce açık olan pencereler
+
+    // TS3'ün menüsündeki "View Icons" eylemini bulup tetikler
+    bool openNative() {
+        QAction* found = nullptr;
+        for (QWidget* w : QApplication::topLevelWidgets())
+            for (QAction* a : w->findChildren<QAction*>()) {
+                QString t = a->text().remove('&');
+                if (t.contains("icon", Qt::CaseInsensitive) && !a->menu() && (!found || t.contains("view", Qt::CaseInsensitive)))
+                    found = a;
+            }
+        if (!found) return false;
+        before.clear();
+        for (QWidget* w : QApplication::topLevelWidgets()) if (w->isVisible()) before.insert(w);
+        picking = true;
+        qApp->installEventFilter(this);
+        QPointer<QAction> action = found;
+        QTimer::singleShot(0, this, [action] { if (action) action->trigger(); });
+        return true;
+    }
+
+    // Açılan pencerede çift tıklanan öğeden icon numarasını okur
+    bool pickFrom(QWidget* w, const QPoint& pos) {
+        QStringList data;
+        auto* view = qobject_cast<QAbstractItemView*>(w->parentWidget());
+        if (view) {
+            QModelIndex i = view->indexAt(pos);
+            if (!i.isValid()) return false;
+            for (int role : { int(Qt::UserRole), int(Qt::UserRole) + 1, int(Qt::ToolTipRole), int(Qt::DisplayRole), int(Qt::StatusTipRole) })
+                data << i.data(role).toString();
+        } else {
+            data << w->toolTip() << w->objectName() << w->accessibleName();
+        }
+        QRegularExpression re("(?:icon_|^|ID\\D{0,3})(-?\\d{3,})", QRegularExpression::CaseInsensitiveOption);
+        for (const QString& d : data) {
+            auto m = re.match(d);
+            if (!m.hasMatch()) continue;
+            value->setText(QString::number((int)(quint32)m.captured(1).toLongLong()));
+            picking = false;
+            qApp->removeEventFilter(this);
+            QPointer<QWidget> dialog = w->window();
+            QTimer::singleShot(0, this, [this, dialog] { if (dialog) dialog->close(); raise(); activateWindow(); });
+            return true;
+        }
+        info->setText(QString("Icon okunamadı: ") + w->metaObject()->className() + " [" + data.join(" | ") + "]");
+        info->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        return false;
+    }
+
     bool eventFilter(QObject* o, QEvent* e) override {
+        if (picking && e->type() == QEvent::MouseButtonDblClick) {
+            auto* w = qobject_cast<QWidget*>(o);
+            if (w && w->window() != this && !before.contains(w->window())
+                    && pickFrom(w, static_cast<QMouseEvent*>(e)->pos()))
+                return true;
+        }
         if (o == value && e->type() == QEvent::MouseButtonDblClick && iconSelected()) { openPicker(); return true; }
         return QDialog::eventFilter(o, e);
     }
@@ -191,6 +247,7 @@ public:
     }
 
     void openPicker() {
+        if (openNative()) return;
         if (picker) { picker->window()->raise(); return; }
         auto* d = new QDialog(this);
         d->setAttribute(Qt::WA_DeleteOnClose);
