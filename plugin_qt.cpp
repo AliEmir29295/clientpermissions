@@ -12,7 +12,7 @@
 
 static TS3Functions ts3;
 static char* pluginID = nullptr;
-static char rcList[128] = {}, rcEdit[128] = {};
+static char rcList[128] = {}, rcEdit[128] = {}, rcIcons[128] = {};
 
 // TS3 olayları farklı thread'den gelebilir: her şeyi arayüz thread'ine aktar
 static QObject* ctx = nullptr;  // silinince bekleyen çağrılar da iptal olur
@@ -39,6 +39,11 @@ public:
     QTimer timer;
     QSet<QString> open{ "sg", "cl", "ch" };
     bool building = false;
+    QLabel* preview = new QLabel;
+    QPointer<QListWidget> picker;
+    QMap<unsigned, QIcon> icons;
+    QSet<unsigned> requested;
+    QString iconDir = QDir::tempPath() + "/ts3_po_icons";
 
     Window() {
         setWindowTitle("Permissions Overview");
@@ -75,6 +80,12 @@ public:
             p.second->setMaximumWidth(70);
             edit->addWidget(p.second);
         }
+        preview->setFixedSize(20, 20);
+        preview->setScaledContents(true);
+        edit->insertWidget(2, preview);
+        value->installEventFilter(this);
+        connect(value, &QLineEdit::textChanged, this, [this] { showPreview(); });
+        connect(tree, &QTreeWidget::itemDoubleClicked, this, [this] { if (iconSelected()) openPicker(); });
         edit->addWidget(skip);
         button(edit, "Uygula", [this] { change(false); });
         button(edit, "Sil", [this] {
@@ -114,7 +125,96 @@ public:
         });
     }
 
+    bool isIcon(unsigned id) { return names.value(id).first == "i_icon_id"; }
+    bool iconSelected() {
+        auto* c = tree->currentItem();
+        return c && isIcon(c->data(0, Qt::UserRole + 1).toUInt());
+    }
+
+    bool eventFilter(QObject* o, QEvent* e) override {
+        if (o == value && e->type() == QEvent::MouseButtonDblClick && iconSelected()) { openPicker(); return true; }
+        return QDialog::eventFilter(o, e);
+    }
+
+    bool loadIcon(unsigned id) {
+        QPixmap p;
+        if (!p.load(iconDir + "/icon_" + QString::number(id))) return false;
+        icons[id] = QIcon(p);
+        return true;
+    }
+
+    // Önbellekte yoksa sunucudan indirir
+    void fetchIcon(unsigned id) {
+        if (!id || icons.contains(id) || requested.contains(id) || loadIcon(id)) return;
+        requested.insert(id);
+        QDir().mkpath(iconDir);
+        anyID transfer;
+        QByteArray file = "/icon_" + QByteArray::number(id), dir = QDir::toNativeSeparators(iconDir).toUtf8();
+        ts3.requestFile(schid, 0, "", file.constData(), 1, 0, dir.constData(), &transfer, rcIcons);
+    }
+
+    void showPreview() {
+        bool on = iconSelected();
+        preview->setVisible(on);
+        if (!on) return;
+        unsigned id = (unsigned)value->text().toInt();
+        fetchIcon(id);
+        preview->setPixmap(icons.value(id).pixmap(20, 20));
+    }
+
+    void updateIcons() {
+        for (QTreeWidgetItemIterator it(tree); *it; ++it)
+            if (isIcon((*it)->data(0, Qt::UserRole + 1).toUInt()) && !(*it)->text(1).isEmpty()) {
+                unsigned id = (unsigned)(*it)->text(1).toInt();
+                fetchIcon(id);
+                (*it)->setIcon(1, icons.value(id));
+            }
+        if (picker)
+            for (int i = 0; i < picker->count(); i++)
+                picker->item(i)->setIcon(icons.value(picker->item(i)->data(Qt::UserRole).toUInt()));
+        showPreview();
+    }
+
+    void iconLoaded() {
+        for (unsigned id : requested.values())
+            if (loadIcon(id)) requested.remove(id);
+        updateIcons();
+    }
+
+    void addIcon(unsigned id) {
+        if (!picker) return;
+        auto* i = new QListWidgetItem(picker);
+        i->setData(Qt::UserRole, id);
+        i->setToolTip(QString::number((int)id));
+        fetchIcon(id);
+        i->setIcon(icons.value(id));
+    }
+
+    void openPicker() {
+        if (picker) { picker->window()->raise(); return; }
+        auto* d = new QDialog(this);
+        d->setAttribute(Qt::WA_DeleteOnClose);
+        d->setWindowTitle("Icons");
+        d->resize(420, 340);
+        auto* v = new QVBoxLayout(d);
+        picker = new QListWidget;
+        picker->setViewMode(QListView::IconMode);
+        picker->setResizeMode(QListView::Adjust);
+        picker->setMovement(QListView::Static);
+        picker->setIconSize(QSize(32, 32));
+        picker->setGridSize(QSize(44, 44));
+        v->addWidget(picker);
+        connect(picker.data(), &QListWidget::itemDoubleClicked, this, [this, d](QListWidgetItem* i) {
+            value->setText(QString::number((int)i->data(Qt::UserRole).toUInt()));
+            d->close();
+        });
+        requested.clear();
+        ts3.requestFileList(schid, 0, "", "/icons", rcIcons);
+        d->show();
+    }
+
     void reload() {
+        if (!*rcIcons) ts3.createReturnCode(pluginID, rcIcons, sizeof(rcIcons));
         pending.clear();
         info->clear();
         title->setText(nick + " in channel \"" + chName + "\"");
@@ -226,6 +326,7 @@ public:
         tree->doItemsLayout();
         tree->verticalScrollBar()->setValue(scroll);
         building = false;
+        updateIcons();
     }
 
     void change(bool remove) {
@@ -353,8 +454,24 @@ EXPORT void ts3plugin_onPermissionOverviewFinishedEvent(uint64) {
     });
 }
 
+EXPORT void ts3plugin_onFileListEvent(uint64 schid, uint64 channelID, const char*, const char* name,
+        uint64, uint64, int, uint64, const char*) {
+    QString n = str(name);
+    if (channelID != 0 || !n.startsWith("icon_")) return;
+    unsigned id = n.mid(5).toUInt();
+    ui([=] { if (win && win->schid == schid) win->addIcon(id); });
+}
+EXPORT void ts3plugin_onFileTransferStatusEvent(anyID, unsigned int, const char*, uint64, uint64) {
+    ui([] { if (win) win->iconLoaded(); });
+}
+
 static int result(const char* msg, unsigned error, const char* rc) {
     if (!rc || !*rc) return 0;
+    if (strcmp(rc, rcIcons) == 0) {
+        QString m = str(msg);
+        if (error != ERROR_ok && error != 0x0501) ui([=] { if (win) win->info->setText("Icon hatası: " + m); });
+        return 1;
+    }
     bool list = strcmp(rc, rcList) == 0;
     if (!list && strcmp(rc, rcEdit) != 0) return 0;
     QString m = str(msg);
