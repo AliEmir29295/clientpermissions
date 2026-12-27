@@ -123,6 +123,18 @@ public:
             grant->setText(x.hasGrant ? QString::number(x.grant) : "");
             skip->setChecked(x.skip);
         });
+        // b_ yetkilerindeki tik kutusu: tikli = 1, tiksiz = 0
+        connect(tree, &QTreeWidget::itemChanged, this, [this](QTreeWidgetItem* i, int col) {
+            if (building || col != 1 || !i->data(0, Qt::UserRole + 2).toBool()) return;
+            unsigned id = i->data(0, Qt::UserRole + 1).toUInt();
+            int val = i->checkState(1) == Qt::Checked ? 1 : 0;
+            int sk = skip->isChecked();
+            ts3.createReturnCode(pluginID, rcEdit, sizeof(rcEdit));
+            if (ts3.requestClientAddPerm(schid, dbid, &id, &val, &sk, 1, rcEdit) != ERROR_ok) {
+                info->setText("İstek gönderilemedi.");
+                timer.start(50);  // tiki eski haline döndür
+            }
+        });
     }
 
     bool isIcon(unsigned id) { return names.value(id).first == "i_icon_id"; }
@@ -298,7 +310,7 @@ public:
         return i;
     }
 
-    void perms(QTreeWidgetItem* parent, const Perms& p) {
+    void perms(QTreeWidgetItem* parent, const Perms& p, bool editable = false) {
         for (auto it = p.begin(); it != p.end(); ++it) {  // QMap: yetki numarası sırası
             QString name = label(it.key());
             if (!name.contains(filter->text(), Qt::CaseInsensitive)) continue;
@@ -313,6 +325,11 @@ public:
                 i->setText(3, x.neg ? "✔" : "");
             }
             if (x.hasGrant) i->setText(4, QString::number(x.grant));
+            if (editable && names.value(it.key()).first.startsWith("b_")) {
+                Val c = vals.value(1).value(dbid).value(it.key());  // client'taki mevcut değer
+                i->setData(0, Qt::UserRole + 2, true);
+                i->setCheckState(1, c.has && c.value ? Qt::Checked : Qt::Unchecked);
+            }
         }
     }
 
@@ -363,14 +380,14 @@ public:
                 QString n = type == 0 ? sg.value(it.key(), "Grup " + QString::number(it.key()))
                           : type == 3 ? cg.value(it.key(), "Grup " + QString::number(it.key()))
                           : type == 2 ? chName : nick;
-                perms(node(s, keys[type] + QString::number(it.key()), n), it.value());
+                perms(node(s, keys[type] + QString::number(it.key()), n), it.value(), type == 1);
             }
             if (type == 0 && !owners.isEmpty()) perms(node(s, "sgall", "All", true), allGroups());
         }
         perms(node(nullptr, "all", "All", true), effective());
         Perms every;
         for (unsigned id : names.keys()) if (!(id & 0x8000)) every[id] = Val();
-        perms(node(nullptr, "add", "Yetki ekle (tüm yetkiler)"), every);
+        perms(node(nullptr, "add", "Yetki ekle (tüm yetkiler)"), every, true);
 
         for (QTreeWidgetItemIterator it(tree); *it; ++it) {
             QString key = (*it)->data(0, Qt::UserRole).toString();
@@ -535,7 +552,10 @@ static int result(const char* msg, unsigned error, const char* rc) {
     ui([=] {
         if (!win) return;
         if (error == ERROR_ok) { if (!list) win->reload(); }
-        else if (!(list && error == 0x0501)) win->info->setText("Hata: " + m);
+        else if (!(list && error == 0x0501)) {
+            if (!list) win->fill();  // reddedildiyse tik eski haline döner
+            win->info->setText("Hata: " + m);
+        }
     });
     return 1;
 }
